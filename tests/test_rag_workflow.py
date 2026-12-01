@@ -19,6 +19,7 @@ from app.api.routes import _is_exhausted_openai_quota
 from app.core.config import get_settings
 from app.rag import workflow
 from app.rag.state import EvidenceGrade, RouteDecision
+from app.rag import vectorstore
 from app.rag.vectorstore import get_embedding_dimension
 
 
@@ -259,6 +260,39 @@ class RagWorkflowTests(unittest.TestCase):
             get_embedding_dimension("sentence-transformers/all-MiniLM-L6-v2"),
             384,
         )
+
+    def test_local_minilm_uses_fastembed_and_returns_langchain_vectors(self):
+        class FakeVector:
+            def tolist(self):
+                return [0.1, 0.2, 0.3]
+
+        class FakeFastEmbed:
+            def __init__(self, model_name, threads):
+                self.model_name = model_name
+                self.threads = threads
+
+            def embed(self, texts):
+                return iter(FakeVector() for _ in texts)
+
+            def query_embed(self, text):
+                _ = text
+                return iter([FakeVector()])
+
+        original_embeddings = vectorstore._embeddings
+        try:
+            vectorstore._embeddings = None
+            with patch.object(vectorstore, "TextEmbedding", FakeFastEmbed):
+                embeddings = vectorstore.get_embeddings()
+
+            self.assertEqual(
+                embeddings._model.model_name,
+                "sentence-transformers/all-MiniLM-L6-v2",
+            )
+            self.assertEqual(embeddings._model.threads, 1)
+            self.assertEqual(embeddings.embed_documents(["VPN"]), [[0.1, 0.2, 0.3]])
+            self.assertEqual(embeddings.embed_query("VPN"), [0.1, 0.2, 0.3])
+        finally:
+            vectorstore._embeddings = original_embeddings
 
     def test_groq_is_preferred_and_openai_remains_a_fallback(self):
         settings = get_settings()

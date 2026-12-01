@@ -186,7 +186,7 @@ The system therefore controls **what to do next** based on its current state.
 |---|---|---|
 | Agent workflow | LangGraph | Stateful routing and conditional decisions |
 | LLM | Groq | Routing, grading, rewriting, answer generation |
-| Embeddings | HuggingFace `all-MiniLM-L6-v2` | Local 384-dimensional embeddings |
+| Embeddings | FastEmbed ONNX `all-MiniLM-L6-v2` | Local 384-dimensional embeddings |
 | Vector DB | Pinecone | Private enterprise knowledge base |
 | External search | Tavily | Fallback when company KB is insufficient |
 | API | FastAPI | Backend and REST endpoints |
@@ -304,7 +304,7 @@ ADMIN_API_KEY=replace_with_a_long_random_secret
 APP_ENV=development
 ```
 
-Rabbit uses Groq for chat when `GROQ_API_KEY` is configured; otherwise it falls back to OpenAI. The default Hugging Face embedding model runs locally and uses 384 dimensions. If you choose an OpenAI embedding model instead, it requires OpenAI API credits and a matching 1536- or 3072-dimension Pinecone index. Restart the app after changing `.env`.
+Rabbit uses Groq for chat when `GROQ_API_KEY` is configured; otherwise it falls back to OpenAI. The default FastEmbed ONNX export of `all-MiniLM-L6-v2` runs locally and uses the same 384-dimensional vector space as the Sentence Transformers model. The Docker image pre-caches the model, avoiding a large first-request model download. If you choose an OpenAI embedding model instead, it requires OpenAI API credits and a matching 1536- or 3072-dimension Pinecone index. Restart the app after changing `.env`.
 
 #### Environment Variable Reference
 
@@ -345,7 +345,7 @@ Load Documents
    ↓
 Chunk Text
    ↓
-HuggingFace Embeddings
+FastEmbed ONNX Embeddings
    ↓
 Pinecone Vector Database
 ```
@@ -370,8 +370,8 @@ http://127.0.0.1:8080/docs
 
 ### Deploy to Render
 
-The included `render.yaml` Blueprint builds with the Dockerfile and checks
-`/api/health`. Create or sync the Blueprint in Render, then enter the prompted
+The included `render.yaml` Blueprint builds with the Dockerfile, pre-caches the
+ONNX embedding model, and checks `/api/health`. Create or sync the Blueprint in Render, then enter the prompted
 API keys in the Render dashboard. Add `OPENAI_API_KEY` only if you use OpenAI as
 a fallback. Never upload or commit `.env`.
 

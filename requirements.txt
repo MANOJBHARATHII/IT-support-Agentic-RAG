@@ -7,13 +7,12 @@ typing_extensions
 langgraph
 langchain-core
 langchain-community
-langchain-huggingface
 langchain-openai
 langchain-groq
 langchain-tavily
 langchain-pinecone
 langchain-text-splitters
-sentence-transformers
+fastembed
 pinecone
 openai
 pypdf

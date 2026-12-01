@@ -122,7 +122,7 @@ def _answer_chat(
                 status_code=503,
                 detail=(
                     "OpenAI API credits are exhausted. Configure GROQ_API_KEY for chat, "
-                    "or use sentence-transformers/all-MiniLM-L6-v2 embeddings with a "
+                    "or use the local MiniLM embeddings with a "
                     "matching 384-dimension Pinecone index. Restart after changing .env."
                 ),
             ) from exc
