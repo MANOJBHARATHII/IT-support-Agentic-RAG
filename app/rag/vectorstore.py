@@ -67,7 +67,7 @@ def ensure_index():
 
     desired_dimension = get_embedding_dimension()
     pc = Pinecone(api_key=settings.pinecone_api_key)
-    names = [x["name"] for x in pc.list_indexes()]
+    names = pc.list_indexes().names()
 
     if settings.pinecone_index_name in names:
         index_info = pc.describe_index(settings.pinecone_index_name)
@@ -83,7 +83,7 @@ def ensure_index():
                 "dimension; the existing index was not changed."
             )
 
-    if settings.pinecone_index_name not in [x["name"] for x in pc.list_indexes()]:
+    if settings.pinecone_index_name not in names:
         pc.create_index(
             name=settings.pinecone_index_name,
             dimension=desired_dimension,

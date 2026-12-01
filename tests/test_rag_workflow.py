@@ -1,0 +1,267 @@
+from collections import deque
+import asyncio
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from fastapi import HTTPException, UploadFile
+from langchain_groq import ChatGroq
+from langchain_core.documents import Document
+from langchain_openai import ChatOpenAI
+from pydantic import ValidationError
+
+from app.api import routes
+from app.api.routes import _is_exhausted_openai_quota
+from app.core.config import get_settings
+from app.rag import workflow
+from app.rag.state import EvidenceGrade, RouteDecision
+from app.rag.vectorstore import get_embedding_dimension
+
+
+class FakeStructuredOutput:
+    def __init__(self, owner, schema):
+        self.owner = owner
+        self.schema = schema
+
+    def invoke(self, prompt):
+        _ = prompt
+        queue = self.owner.routes if self.schema is RouteDecision else self.owner.grades
+        return queue.popleft()
+
+
+class FakeLLM:
+    def __init__(self, routes=(), grades=(), responses=()):
+        self.routes = deque(routes)
+        self.grades = deque(grades)
+        self.responses = deque(responses)
+
+    def with_structured_output(self, schema, method=None):
+        if method != "json_mode":
+            raise AssertionError(f"Unexpected structured-output method: {method}")
+        return FakeStructuredOutput(self, schema)
+
+    def invoke(self, prompt):
+        _ = prompt
+        return SimpleNamespace(content=self.responses.popleft())
+
+
+class FakeRetriever:
+    def __init__(self, documents_by_call):
+        self.documents_by_call = deque(documents_by_call)
+
+    def invoke(self, query):
+        _ = query
+        return self.documents_by_call.popleft()
+
+
+class FakeWebSearch:
+    def invoke(self, request):
+        _ = request
+        return {
+            "answer": "Vendor guidance",
+            "results": [
+                {
+                    "title": "Vendor support",
+                    "url": "https://vendor.example/support",
+                    "content": "Relevant support steps",
+                }
+            ],
+        }
+
+
+class RagWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.document = Document(
+            page_content="Connect to the VPN using the company client.",
+            metadata={"source": "service_desk.md"},
+        )
+
+    def test_direct_route_does_not_retrieve_documents(self):
+        fake_llm = FakeLLM(
+            routes=[RouteDecision(route="direct")],
+            responses=["Hello! How can I help?"],
+        )
+        with patch.object(workflow, "llm", return_value=fake_llm), patch.object(
+            workflow, "get_retriever", side_effect=AssertionError("unexpected retrieval")
+        ):
+            result = workflow.ask("Hello")
+
+        self.assertEqual(result["source_used"], "direct")
+        self.assertEqual(result["answer"], "Hello! How can I help?")
+
+    def test_good_private_evidence_generates_private_answer_and_citation(self):
+        fake_llm = FakeLLM(
+            routes=[RouteDecision(route="kb")],
+            grades=[EvidenceGrade(grade="good")],
+            responses=["Use the company VPN client."],
+        )
+        retriever = FakeRetriever([[self.document]])
+        with patch.object(workflow, "llm", return_value=fake_llm), patch.object(
+            workflow, "get_retriever", return_value=retriever
+        ):
+            result = workflow.ask("How do I connect to the VPN?")
+
+        self.assertEqual(result["source_used"], "private_kb")
+        self.assertEqual(result["citations"][0]["title"], "service_desk.md")
+        self.assertIn("KB evidence grade → GOOD", result["trace"])
+
+    def test_weak_private_evidence_uses_web_results_and_citations(self):
+        fake_llm = FakeLLM(
+            routes=[RouteDecision(route="kb")],
+            grades=[
+                EvidenceGrade(grade="weak"),
+                EvidenceGrade(grade="good"),
+            ],
+            responses=["Follow the vendor support steps."],
+        )
+        retriever = FakeRetriever([[]])
+        with patch.object(workflow, "llm", return_value=fake_llm), patch.object(
+            workflow, "get_retriever", return_value=retriever
+        ), patch.object(workflow, "web_search_tool", return_value=FakeWebSearch()):
+            result = workflow.ask("How do I resolve this vendor issue?")
+
+        self.assertEqual(result["source_used"], "web_search")
+        self.assertEqual(result["citations"][0]["url"], "https://vendor.example/support")
+        self.assertIn("Web fallback → Tavily search", result["trace"])
+
+    def test_weak_web_evidence_rewrites_query_and_retries_private_kb(self):
+        fake_llm = FakeLLM(
+            routes=[RouteDecision(route="kb")],
+            grades=[
+                EvidenceGrade(grade="weak"),
+                EvidenceGrade(grade="weak"),
+                EvidenceGrade(grade="good"),
+            ],
+            responses=["rewritten VPN query", "Use the company VPN client."],
+        )
+        retriever = FakeRetriever([[], [self.document]])
+        with (
+            patch.object(workflow, "llm", return_value=fake_llm),
+            patch.object(workflow, "get_retriever", return_value=retriever),
+            patch.object(workflow, "web_search_tool", return_value=FakeWebSearch()),
+            patch.object(workflow.settings, "max_retries", 1),
+        ):
+            result = workflow.ask("VPN issue")
+
+        self.assertEqual(result["retry_count"], 1)
+        self.assertEqual(result["source_used"], "private_kb")
+        self.assertTrue(any("Query rewrite" in entry for entry in result["trace"]))
+
+    def test_retry_limit_stops_on_insufficient_evidence(self):
+        fake_llm = FakeLLM(
+            routes=[RouteDecision(route="kb")],
+            grades=[
+                EvidenceGrade(grade="weak"),
+                EvidenceGrade(grade="weak"),
+                EvidenceGrade(grade="weak"),
+                EvidenceGrade(grade="weak"),
+            ],
+            responses=["rewritten query"],
+        )
+        retriever = FakeRetriever([[], []])
+        with (
+            patch.object(workflow, "llm", return_value=fake_llm),
+            patch.object(workflow, "get_retriever", return_value=retriever),
+            patch.object(workflow, "web_search_tool", return_value=FakeWebSearch()),
+            patch.object(workflow.settings, "max_retries", 1),
+        ):
+            result = workflow.ask("Unclear support question")
+
+        self.assertEqual(result["retry_count"], 1)
+        self.assertEqual(result["source_used"], "insufficient_evidence")
+        self.assertIn("Stopped → insufficient reliable evidence", result["trace"])
+
+    def test_chat_question_is_trimmed_and_blank_input_is_rejected(self):
+        self.assertEqual(routes.ChatRequest(question="  hello  ").question, "hello")
+        with self.assertRaises(ValidationError):
+            routes.ChatRequest(question="   ")
+
+    def test_exhausted_openai_credits_are_distinguished_from_rate_limits(self):
+        class ApiError(Exception):
+            status_code = 429
+            body = {"error": {"code": "credit_balance_exhausted"}}
+
+        class RateLimitError(Exception):
+            status_code = 429
+            body = {"error": {"code": "rate_limit_exceeded"}}
+
+        self.assertTrue(_is_exhausted_openai_quota(ApiError()))
+        self.assertFalse(_is_exhausted_openai_quota(RateLimitError()))
+
+    def test_default_embedding_dimension_matches_local_minilm(self):
+        self.assertEqual(
+            get_embedding_dimension("sentence-transformers/all-MiniLM-L6-v2"),
+            384,
+        )
+
+    def test_groq_is_preferred_and_openai_remains_a_fallback(self):
+        settings = get_settings()
+        original_groq_key = settings.groq_api_key
+        original_openai_key = settings.openai_api_key
+        original_llm = workflow._llm
+        try:
+            settings.groq_api_key = "offline-test-groq-key"
+            settings.openai_api_key = "offline-test-openai-key"
+            workflow._llm = None
+            self.assertIsInstance(workflow.llm(), ChatGroq)
+
+            settings.groq_api_key = ""
+            workflow._llm = None
+            self.assertIsInstance(workflow.llm(), ChatOpenAI)
+        finally:
+            settings.groq_api_key = original_groq_key
+            settings.openai_api_key = original_openai_key
+            workflow._llm = original_llm
+
+    def test_tavily_wrapper_receives_configured_key(self):
+        settings = get_settings()
+        original_key = settings.tavily_api_key
+        original_tool = workflow._web_search
+        try:
+            settings.tavily_api_key = "offline-test-tavily-key"
+            workflow._web_search = None
+            tool = workflow.web_search_tool()
+            self.assertEqual(
+                tool.api_wrapper.tavily_api_key.get_secret_value(),
+                "offline-test-tavily-key",
+            )
+        finally:
+            settings.tavily_api_key = original_key
+            workflow._web_search = original_tool
+
+    def test_ingestion_is_disabled_for_missing_or_placeholder_admin_keys(self):
+        upload = UploadFile(filename="policy.txt", file=BytesIO(b"policy"))
+        for configured_key in ("", "change-me", "replace_with_a_long_random_secret"):
+            with self.subTest(configured_key="not configured securely"):
+                with patch.object(routes.settings, "admin_api_key", configured_key):
+                    with self.assertRaises(HTTPException) as raised:
+                        asyncio.run(routes.ingest(file=upload, x_admin_key=""))
+
+                self.assertEqual(raised.exception.status_code, 503)
+                self.assertIn("ADMIN_API_KEY", raised.exception.detail)
+
+    def test_ingestion_with_a_strong_key_uses_the_indexing_pipeline(self):
+        with TemporaryDirectory() as upload_dir:
+            upload = UploadFile(filename="policy.txt", file=BytesIO(b"policy"))
+            with (
+                patch.object(routes.settings, "admin_api_key", "k" * 40),
+                patch.object(routes.settings, "upload_dir", upload_dir),
+                patch.object(routes, "load_file", return_value=[self.document]),
+                patch.object(routes, "chunk_documents", return_value=[self.document]),
+                patch.object(routes, "add_documents", return_value=["vector-id"]),
+            ):
+                result = asyncio.run(
+                    routes.ingest(file=upload, x_admin_key="k" * 40)
+                )
+            file_was_saved = Path(upload_dir, "policy.txt").is_file()
+
+        self.assertEqual(result["chunks"], 1)
+        self.assertEqual(result["ids_created"], 1)
+        self.assertTrue(file_was_saved)
+
+
+if __name__ == "__main__":
+    unittest.main()
