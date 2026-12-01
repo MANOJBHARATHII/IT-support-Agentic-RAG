@@ -1,7 +1,9 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import secrets
-from fastapi import APIRouter, UploadFile, File, HTTPException, Header
+from fastapi import APIRouter, UploadFile, File, HTTPException, Header, Form
 from pydantic import BaseModel, Field, field_validator
+from langchain_core.documents import Document
 from app.core.config import get_settings
 from app.rag.workflow import ask
 from app.rag.vectorstore import add_documents 
@@ -16,6 +18,7 @@ _INSECURE_ADMIN_KEYS = {
     "your-secure-key",
     "replace_with_a_long_random_secret",
 }
+MAX_CHAT_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
 class ChatRequest(BaseModel):
     question: str = Field(min_length=2, max_length=3000)
@@ -50,8 +53,58 @@ def health():
 
 @router.post("/chat")
 def chat(payload: ChatRequest):
+    return _answer_chat(payload)
+
+
+@router.post("/chat/attachment")
+async def chat_with_attachment(
+    question: str = Form(...),
+    file: UploadFile = File(...),
+):
+    question = question.strip()
+    if not 2 <= len(question) <= 3000:
+        raise HTTPException(
+            status_code=422,
+            detail="Question must contain 2 to 3000 characters.",
+        )
+    payload = ChatRequest(question=question)
+    filename = Path((file.filename or "").replace("\\", "/")).name
+    suffix = Path(filename).suffix.lower()
+    if suffix not in SUPPORTED:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Supported: {', '.join(sorted(SUPPORTED))}",
+        )
+
     try:
-        result = ask(payload.question)
+        content = await file.read(MAX_CHAT_ATTACHMENT_BYTES + 1)
+    finally:
+        await file.close()
+    if len(content) > MAX_CHAT_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=413, detail="Attachment exceeds the 10 MB limit.")
+
+    with TemporaryDirectory() as temp_dir:
+        path = Path(temp_dir) / f"attachment{suffix}"
+        path.write_bytes(content)
+        docs = load_file(path)
+
+    if not any(document.page_content.strip() for document in docs):
+        raise HTTPException(status_code=400, detail="The attachment contains no readable text.")
+
+    for document in docs:
+        document.metadata["source"] = filename
+    chunks = chunk_documents(docs)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="The attachment contains no readable text.")
+    return _answer_chat(payload, attached_docs=chunks)
+
+
+def _answer_chat(
+    payload: ChatRequest,
+    attached_docs: list[Document] | None = None,
+):
+    try:
+        result = ask(payload.question, attached_docs=attached_docs)
         write_audit(payload.question, result["source_used"], result.get("trace", []))
 
         return {

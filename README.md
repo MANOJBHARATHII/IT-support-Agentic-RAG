@@ -544,4 +544,12 @@ Protected by the `X-Admin-Key` request header.
 
 Uploads a document and adds its chunks to Pinecone.
 
+### `POST /api/chat/attachment`
+
+Send a question and one PDF, DOCX, TXT, or MD attachment as multipart form fields
+named `question` and `file`. The attachment is parsed and searched for that
+request only; it is not saved or added to the shared Pinecone knowledge base.
+Attachments are limited to 10 MB. The response uses `source_used: "attachment"`
+when the attached document provides enough evidence.
+
 ---

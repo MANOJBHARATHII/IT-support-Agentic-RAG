@@ -1,12 +1,14 @@
 import logging
-from typing import Literal
+from typing import List, Literal, Optional
 from langchain_groq import ChatGroq
 from langchain_openai import ChatOpenAI
 from langchain_tavily import TavilySearch
+from langchain_core.documents import Document
+from langchain_core.vectorstores import InMemoryVectorStore
 from langgraph.graph import StateGraph, START, END
 from app.core.config import get_settings
 from app.rag.state import AgentState, RouteDecision, EvidenceGrade
-from app.rag.vectorstore import get_retriever
+from app.rag.vectorstore import get_embeddings, get_retriever
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -54,6 +56,12 @@ def add_trace(state: AgentState, message: str):
     return [*state.get("trace", []), message]
 
 def route_question(state: AgentState):
+    if state.get("attached_docs"):
+        return {
+            "source_used": "kb",
+            "trace": add_trace(state, "Attached document → answering from attachment"),
+        }
+
     router = llm().with_structured_output(RouteDecision, method="json_mode")
     decision = router.invoke(f"""
 You route messages for an enterprise IT support assistant.
@@ -69,6 +77,17 @@ def route_after_router(state: AgentState) -> Literal["retrieve_kb", "direct_answ
     return "retrieve_kb" if state["source_used"] == "kb" else "direct_answer"
 
 def retrieve_kb(state: AgentState):
+    attached_docs = state.get("attached_docs", [])
+    if attached_docs:
+        store = InMemoryVectorStore.from_documents(attached_docs, get_embeddings())
+        docs = store.as_retriever(
+            search_kwargs={"k": settings.top_k}
+        ).invoke(state["current_query"])
+        return {
+            "kb_docs": docs,
+            "trace": add_trace(state, f"Attachment retrieval → {len(docs)} chunks"),
+        }
+
     docs = get_retriever().invoke(state["current_query"])
     return {"kb_docs": docs, "trace": add_trace(state, f"Private KB retrieval → {len(docs)} chunks")}
 
@@ -84,8 +103,10 @@ Otherwise return weak. JSON: {{"grade":"good"}} or {{"grade":"weak"}}.
 """)
     return {"kb_grade": grade.grade, "trace": add_trace(state, f"KB evidence grade → {grade.grade.upper()}")}
 
-def after_kb(state: AgentState) -> Literal["generate_from_kb", "search_web"]:
-    return "generate_from_kb" if state["kb_grade"] == "good" else "search_web"
+def after_kb(state: AgentState) -> Literal["generate_from_kb", "search_web", "insufficient"]:
+    if state["kb_grade"] == "good":
+        return "generate_from_kb"
+    return "insufficient" if state.get("attached_docs") else "search_web"
 
 def search_web(state: AgentState):
     result = web_search_tool().invoke({"query": state["current_query"]})
@@ -137,11 +158,14 @@ Question: {state['question']}
 
 def generate_from_kb(state: AgentState):
     context = "\n\n".join(f"[Source: {d.metadata.get('source','unknown')}]\n{d.page_content}" for d in state["kb_docs"])
+    attached = bool(state.get("attached_docs"))
+    evidence_name = "the attached document" if attached else "the private company KB"
+    evidence_label = "Attached document" if attached else "Private KB"
     answer = llm().invoke(f"""
-You are an enterprise IT support copilot. Answer ONLY from the private company KB below.
+You are an enterprise IT support copilot. Answer ONLY from {evidence_name} below.
 Be concise, actionable, and safe. If steps are present, present them clearly.
-Do not invent policy details. Mention that the answer is based on the company's private knowledge base.
-Question: {state['question']}\n\nPrivate KB:\n{context}
+Do not invent details. State that the answer is based on {evidence_name}.
+Question: {state['question']}\n\n{evidence_label}:\n{context}
 """).content
     citations = []
     seen = set()
@@ -149,8 +173,19 @@ Question: {state['question']}\n\nPrivate KB:\n{context}
         src = d.metadata.get("source", "Private KB")
         if src not in seen:
             seen.add(src)
-            citations.append({"title": src.split("/")[-1], "url": "", "type": "private_kb"})
-    return {"answer": answer, "source_used": "private_kb", "citations": citations, "trace": add_trace(state, "Answer generation → PRIVATE KB")}
+            citations.append({
+                "title": src.split("/")[-1],
+                "url": "",
+                "type": "attachment" if attached else "private_kb",
+            })
+    source_used = "attachment" if attached else "private_kb"
+    trace_message = "Answer generation → ATTACHMENT" if attached else "Answer generation → PRIVATE KB"
+    return {
+        "answer": answer,
+        "source_used": source_used,
+        "citations": citations,
+        "trace": add_trace(state, trace_message),
+    }
 
 def generate_from_web(state: AgentState):
     answer = llm().invoke(f"""
@@ -165,8 +200,13 @@ def direct_answer(state: AgentState):
     return {"answer": answer, "source_used": "direct", "trace": add_trace(state, "Direct response → no retrieval")}
 
 def insufficient(state: AgentState):
+    answer = (
+        "I couldn't find enough relevant information in the attached document to answer confidently."
+        if state.get("attached_docs")
+        else "I couldn't find enough reliable evidence in the company knowledge base or external search to answer confidently. Please contact the IT help desk or provide more details."
+    )
     return {
-        "answer": "I couldn't find enough reliable evidence in the company knowledge base or external search to answer confidently. Please contact the IT help desk or provide more details.",
+        "answer": answer,
         "source_used": "insufficient_evidence",
         "trace": add_trace(state, "Stopped → insufficient reliable evidence"),
     }
@@ -193,7 +233,9 @@ def build_graph():
     })
     graph.add_edge("retrieve_kb", "grade_kb")
     graph.add_conditional_edges("grade_kb", after_kb, {
-        "generate_from_kb": "generate_from_kb", "search_web": "search_web"
+        "generate_from_kb": "generate_from_kb",
+        "search_web": "search_web",
+        "insufficient": "insufficient",
     })
     graph.add_edge("search_web", "grade_web")
     graph.add_conditional_edges("grade_web", after_web, {
@@ -208,11 +250,12 @@ def build_graph():
 
 agent_graph = build_graph()
 
-def ask(question: str):
+def ask(question: str, attached_docs: Optional[List[Document]] = None):
     initial: AgentState = {
         "question": question,
         "current_query": question,
         "kb_docs": [],
+        "attached_docs": attached_docs or [],
         "web_results": "",
         "kb_grade": "",
         "web_grade": "",

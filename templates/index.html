@@ -133,9 +133,17 @@
         <form class="composer" id="chat-form">
           <label class="sr-only" for="question">Ask your IT support question</label>
           <textarea id="question" name="question" rows="1" maxlength="3000" placeholder="Ask anything about your work tech…" required></textarea>
+          <div class="attachment-preview" id="chat-attachment-preview" hidden>
+            <span class="attachment-name" id="chat-attachment-name"></span>
+            <button class="remove-attachment" id="remove-chat-attachment" type="button" aria-label="Remove attachment">Remove</button>
+          </div>
           <div class="composer-toolbar">
             <div class="composer-hint"><span class="composer-sparkle">✳</span><span>Grounded in your company knowledge</span></div>
             <div class="composer-actions">
+              <input class="sr-only" id="chat-attachment" type="file" accept=".pdf,.docx,.txt,.md">
+              <button class="attach-button" id="attach-button" type="button" aria-label="Attach a document" title="Attach a document (up to 10 MB)">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20.5 11.5-8.8 8.8a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.5-8.5"/></svg>
+              </button>
               <span class="keyboard-hint">Enter to send</span>
               <button class="send-button" id="send-button" type="submit" aria-label="Send message" disabled>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>

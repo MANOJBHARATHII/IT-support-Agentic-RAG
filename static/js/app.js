@@ -10,6 +10,11 @@
   const conversationEnd = document.getElementById("conversation-end");
   const historyList = document.getElementById("history-list");
   const newChatButton = document.getElementById("new-chat-button");
+  const chatAttachmentInput = document.getElementById("chat-attachment");
+  const attachButton = document.getElementById("attach-button");
+  const attachmentPreview = document.getElementById("chat-attachment-preview");
+  const attachmentName = document.getElementById("chat-attachment-name");
+  const removeAttachmentButton = document.getElementById("remove-chat-attachment");
   const fileInput = document.getElementById("document-file");
   const fileLabel = document.getElementById("file-label");
   const uploadButton = document.getElementById("upload-button");
@@ -24,6 +29,7 @@
     busy = value;
     sendButton.disabled = value || !questionInput.value.trim();
     questionInput.disabled = value;
+    attachButton.disabled = value;
     typingIndicator.hidden = !value;
     if (value) scrollToBottom();
   }
@@ -32,12 +38,18 @@
     requestAnimationFrame(() => conversationEnd.scrollIntoView({ behavior: "smooth", block: "end" }));
   }
 
-  function addUserMessage(text) {
+  function addUserMessage(text, attachedFilename = "") {
     const row = document.createElement("article");
     row.className = "message user-message";
     const bubble = document.createElement("div");
     bubble.className = "user-bubble";
     bubble.textContent = text;
+    if (attachedFilename) {
+      const attachment = document.createElement("span");
+      attachment.className = "user-attachment";
+      attachment.textContent = "Attached: " + attachedFilename;
+      bubble.append(document.createElement("br"), attachment);
+    }
     row.append(bubble);
     messages.append(row);
   }
@@ -112,6 +124,7 @@
   }
 
   function sourceName(source) {
+    if (source === "attachment") return "Attached document";
     if (source === "private_kb") return "Company knowledge";
     if (source === "web_search" || source === "web") return "Web search";
     if (source === "insufficient_evidence") return "Evidence unavailable";
@@ -249,19 +262,28 @@
   async function submitQuestion(question) {
     const prompt = question.trim();
     if (!prompt || busy) return;
+    const attachment = chatAttachmentInput.files && chatAttachmentInput.files[0];
     welcomeView.hidden = true;
-    addUserMessage(prompt);
+    addUserMessage(prompt, attachment ? attachment.name : "");
     questionInput.value = "";
     updateComposer();
     saveHistory(prompt);
     setBusy(true);
 
     try {
-      const response = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: prompt })
-      });
+      let response;
+      if (attachment) {
+        const body = new FormData();
+        body.append("question", prompt);
+        body.append("file", attachment);
+        response = await fetch("/api/chat/attachment", { method: "POST", body });
+      } else {
+        response = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question: prompt })
+        });
+      }
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         const detail = typeof data.detail === "string" ? data.detail : "The assistant could not process your request.";
@@ -274,6 +296,9 @@
         source_used: "insufficient_evidence"
       });
     } finally {
+      chatAttachmentInput.value = "";
+      attachmentPreview.hidden = true;
+      attachmentName.textContent = "";
       setBusy(false);
       scrollToBottom();
       questionInput.focus();
@@ -345,6 +370,17 @@
     event.preventDefault();
     submitQuestion(questionInput.value);
   });
+  attachButton.addEventListener("click", () => chatAttachmentInput.click());
+  chatAttachmentInput.addEventListener("change", () => {
+    const file = chatAttachmentInput.files && chatAttachmentInput.files[0];
+    attachmentName.textContent = file ? file.name : "";
+    attachmentPreview.hidden = !file;
+  });
+  removeAttachmentButton.addEventListener("click", () => {
+    chatAttachmentInput.value = "";
+    attachmentName.textContent = "";
+    attachmentPreview.hidden = true;
+  });
   questionInput.addEventListener("input", updateComposer);
   questionInput.addEventListener("keydown", event => {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -359,6 +395,9 @@
     messages.replaceChildren();
     welcomeView.hidden = false;
     questionInput.value = "";
+    chatAttachmentInput.value = "";
+    attachmentName.textContent = "";
+    attachmentPreview.hidden = true;
     updateComposer();
     closeSidebar();
     questionInput.focus();

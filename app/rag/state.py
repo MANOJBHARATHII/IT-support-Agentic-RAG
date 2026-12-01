@@ -13,6 +13,7 @@ class AgentState(TypedDict):
     question: str
     current_query: str
     kb_docs: List[Document]
+    attached_docs: List[Document]
     web_results: str
     kb_grade: str
     web_grade: str

@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from fastapi import HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.testclient import TestClient
 from langchain_groq import ChatGroq
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
@@ -107,6 +108,68 @@ class RagWorkflowTests(unittest.TestCase):
         self.assertEqual(result["source_used"], "private_kb")
         self.assertEqual(result["citations"][0]["title"], "service_desk.md")
         self.assertIn("KB evidence grade → GOOD", result["trace"])
+
+    def test_attachment_answers_from_request_scoped_chunks_without_kb_or_web(self):
+        fake_llm = FakeLLM(
+            grades=[EvidenceGrade(grade="good")],
+            responses=["Use the company VPN client, according to the attached file."],
+        )
+        attachment_retriever = FakeRetriever([[self.document]])
+        attachment_store = SimpleNamespace(
+            as_retriever=lambda **kwargs: attachment_retriever
+        )
+        with (
+            patch.object(workflow, "llm", return_value=fake_llm),
+            patch.object(
+                workflow.InMemoryVectorStore,
+                "from_documents",
+                return_value=attachment_store,
+            ),
+            patch.object(workflow, "get_embeddings", return_value=object()),
+            patch.object(
+                workflow,
+                "get_retriever",
+                side_effect=AssertionError("attachment should not query shared KB"),
+            ),
+            patch.object(
+                workflow,
+                "web_search_tool",
+                side_effect=AssertionError("attachment should not use external search"),
+            ),
+        ):
+            result = workflow.ask(
+                "What does this document say about VPN?",
+                attached_docs=[self.document],
+            )
+
+        self.assertEqual(result["source_used"], "attachment")
+        self.assertEqual(result["citations"][0]["type"], "attachment")
+        self.assertEqual(result["citations"][0]["title"], "service_desk.md")
+        self.assertIn("Attachment retrieval → 1 chunks", result["trace"])
+
+    def test_weak_attachment_evidence_does_not_fall_back_to_web(self):
+        fake_llm = FakeLLM(grades=[EvidenceGrade(grade="weak")])
+        attachment_store = SimpleNamespace(
+            as_retriever=lambda **kwargs: FakeRetriever([[self.document]])
+        )
+        with (
+            patch.object(workflow, "llm", return_value=fake_llm),
+            patch.object(
+                workflow.InMemoryVectorStore,
+                "from_documents",
+                return_value=attachment_store,
+            ),
+            patch.object(workflow, "get_embeddings", return_value=object()),
+            patch.object(
+                workflow,
+                "web_search_tool",
+                side_effect=AssertionError("attachment should not use external search"),
+            ),
+        ):
+            result = workflow.ask("Unanswerable question", attached_docs=[self.document])
+
+        self.assertEqual(result["source_used"], "insufficient_evidence")
+        self.assertIn("attached document", result["answer"])
 
     def test_weak_private_evidence_uses_web_results_and_citations(self):
         fake_llm = FakeLLM(
@@ -261,6 +324,97 @@ class RagWorkflowTests(unittest.TestCase):
         self.assertEqual(result["chunks"], 1)
         self.assertEqual(result["ids_created"], 1)
         self.assertTrue(file_was_saved)
+
+    def test_chat_attachment_uses_file_as_ephemeral_context(self):
+        upload = UploadFile(filename="policy.txt", file=BytesIO(b"policy"))
+        loaded_paths = []
+        parsed_document = Document(
+            page_content="Use the company VPN client.",
+            metadata={"source": "temporary-path"},
+        )
+        chat_result = {
+            "answer": "Use the company VPN client.",
+            "source_used": "attachment",
+            "trace": [],
+            "citations": [],
+            "current_query": "VPN setup",
+        }
+        def load_attachment(path):
+            loaded_paths.append(Path(path))
+            return [parsed_document]
+
+        with (
+            patch.object(routes, "load_file", side_effect=load_attachment),
+            patch.object(routes, "chunk_documents", side_effect=lambda docs: list(docs)),
+            patch.object(routes, "ask", return_value=chat_result) as ask,
+            patch.object(routes, "write_audit"),
+            patch.object(
+                routes,
+                "add_documents",
+                side_effect=AssertionError("chat attachments must not enter shared KB"),
+            ),
+        ):
+            result = asyncio.run(
+                routes.chat_with_attachment(
+                    question="  VPN setup  ",
+                    file=upload,
+                )
+            )
+
+        self.assertEqual(result["source_used"], "attachment")
+        self.assertEqual(ask.call_args.kwargs["attached_docs"][0].metadata["source"], "policy.txt")
+        self.assertFalse(loaded_paths[0].exists())
+
+    def test_chat_attachment_endpoint_accepts_multipart_request(self):
+        test_app = FastAPI()
+        test_app.include_router(routes.router)
+        document = Document(
+            page_content="Reset instructions",
+            metadata={"source": "temporary-path"},
+        )
+        response_data = {
+            "answer": "Follow the attached reset instructions.",
+            "source_used": "attachment",
+            "trace": [],
+            "citations": [],
+            "current_query": "Summarize this",
+        }
+        with (
+            patch.object(routes, "load_file", return_value=[document]),
+            patch.object(routes, "chunk_documents", side_effect=lambda docs: list(docs)),
+            patch.object(routes, "ask", return_value=response_data),
+            patch.object(routes, "write_audit"),
+        ):
+            response = TestClient(test_app).post(
+                "/api/chat/attachment",
+                data={"question": "Summarize this"},
+                files={"file": ("reset.txt", b"Reset instructions", "text/plain")},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["source_used"], "attachment")
+
+    def test_chat_attachment_rejects_unsupported_and_oversized_files(self):
+        unsupported = UploadFile(filename="image.png", file=BytesIO(b"image"))
+        with self.assertRaises(HTTPException) as raised:
+            asyncio.run(
+                routes.chat_with_attachment(
+                    question="What is in this file?",
+                    file=unsupported,
+                )
+            )
+        self.assertEqual(raised.exception.status_code, 400)
+
+        oversized = UploadFile(filename="policy.txt", file=BytesIO(b"12345"))
+        with patch.object(routes, "MAX_CHAT_ATTACHMENT_BYTES", 4):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(
+                    routes.chat_with_attachment(
+                        question="What is in this file?",
+                        file=oversized,
+                    )
+                )
+        self.assertEqual(raised.exception.status_code, 413)
 
 
 if __name__ == "__main__":
