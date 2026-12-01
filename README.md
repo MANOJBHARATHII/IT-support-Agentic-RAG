@@ -192,7 +192,7 @@ The system therefore controls **what to do next** based on its current state.
 | API | FastAPI | Backend and REST endpoints |
 | Frontend | HTML/CSS/JavaScript | Employee-facing interface |
 | Audit | SQLite | Basic decision-path logging |
-| Packaging | Docker | Reproducible deployment |
+| Runtime | Uvicorn | Serves the FastAPI application |
 
 ---
 
@@ -237,7 +237,6 @@ FDE_Agentic_RAG_IT_Copilot/
 │
 ├── uploads/
 ├── .env.example
-├── Dockerfile
 ├── ingest_sample_kb.py
 ├── requirements.txt
 ├── run.py
@@ -366,6 +365,18 @@ FastAPI API docs:
 ```text
 http://127.0.0.1:8080/docs
 ```
+
+### Deploy to Render (native Python)
+
+Create a Python web service with:
+
+- **Build command:** `pip install -r requirements.txt`
+- **Start command:** `python run.py`
+
+`run.py` uses Render's `PORT` environment variable and binds to `0.0.0.0` when
+that variable is present. Add the required API keys from the environment
+variable reference in the Render dashboard; do not upload or commit `.env`.
+Deploy the latest commit after changing dependencies.
 
 ---
 
