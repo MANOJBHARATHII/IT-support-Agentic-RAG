@@ -368,15 +368,17 @@ http://127.0.0.1:8080/docs
 
 ### Deploy to Render (native Python)
 
-Create a Python web service with:
+Use the included `render.yaml` Blueprint to create a native Python web service.
+It installs `requirements.txt`, runs `python run.py`, and checks `/api/health`.
+The app uses Render's `PORT` environment variable and binds to `0.0.0.0` when
+that variable is present. Enter the prompted API keys in Render; add
+`OPENAI_API_KEY` only if you use OpenAI as a fallback. Never upload or commit
+`.env`.
 
-- **Build command:** `pip install -r requirements.txt`
-- **Start command:** `python run.py`
-
-`run.py` uses Render's `PORT` environment variable and binds to `0.0.0.0` when
-that variable is present. Add the required API keys from the environment
-variable reference in the Render dashboard; do not upload or commit `.env`.
-Deploy the latest commit after changing dependencies.
+The existing Render service is configured to build with Docker. Creating this
+Blueprint does not change that service automatically; create a new service from
+the Blueprint or change the existing service's runtime to Python before
+deploying.
 
 ---
 
