@@ -237,6 +237,8 @@ FDE_Agentic_RAG_IT_Copilot/
 │
 ├── uploads/
 ├── .env.example
+├── .dockerignore
+├── Dockerfile
 ├── ingest_sample_kb.py
 ├── requirements.txt
 ├── run.py
@@ -366,19 +368,16 @@ FastAPI API docs:
 http://127.0.0.1:8080/docs
 ```
 
-### Deploy to Render (native Python)
+### Deploy to Render
 
-Use the included `render.yaml` Blueprint to create a native Python web service.
-It installs `requirements.txt`, runs `python run.py`, and checks `/api/health`.
-The app uses Render's `PORT` environment variable and binds to `0.0.0.0` when
-that variable is present. Enter the prompted API keys in Render; add
-`OPENAI_API_KEY` only if you use OpenAI as a fallback. Never upload or commit
-`.env`.
+The included `render.yaml` Blueprint builds with the Dockerfile and checks
+`/api/health`. Create or sync the Blueprint in Render, then enter the prompted
+API keys in the Render dashboard. Add `OPENAI_API_KEY` only if you use OpenAI as
+a fallback. Never upload or commit `.env`.
 
-The existing Render service is configured to build with Docker. Creating this
-Blueprint does not change that service automatically; create a new service from
-the Blueprint or change the existing service's runtime to Python before
-deploying.
+For an existing Docker service, commit and push the Dockerfile before deploying.
+If the service still reports that the Dockerfile is missing, verify its Docker
+context is the repository root containing this file, then redeploy.
 
 ---
 

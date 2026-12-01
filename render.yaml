@@ -1,13 +1,11 @@
 services:
   - type: web
     name: it-support-agentic-rag
-    runtime: python
-    buildCommand: pip install -r requirements.txt
-    startCommand: python run.py
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     healthCheckPath: /api/health
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.11.11
       - key: APP_ENV
         value: production
       - key: GROQ_API_KEY
